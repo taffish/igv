@@ -1,5 +1,6 @@
 # Debian base manifest is pinned; APT resolves current Bookworm security packages.
-# APT indexes/package bytes can drift or expire; this is not a full package snapshot.
+# APT indexes/package bytes can drift or expire. Recheck package versions on rebuild.
+# Recover unavailable archives from byte-identical verified copies only.
 FROM debian:12-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS novnc
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -21,7 +22,7 @@ RUN set -eux; \
     tar -xzf /tmp/novnc.tar.gz -C /opt; \
     mv "/opt/noVNC-${NOVNC_VERSION}" /opt/noVNC
 
-FROM debian:12-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+FROM debian:12-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS distribution
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -31,8 +32,8 @@ ARG TEMURIN_TAG=jdk-21.0.13.1%2B2
 ARG TEMURIN_VERSION=21.0.13.1_2
 ARG TEMURIN_X64_SHA256=18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0
 ARG TEMURIN_AARCH64_SHA256=52bc58323d9266538a6361a3cf8365fc1186dd9510d7f33f623681c4aabb7e72
-ARG IGV_VERSION=2.19.9
-ARG IGV_ZIP_SHA256=733131d4537c7158b23c976cb57f2490afd609fc38153f4861bef88a36edf105
+ARG IGV_VERSION=3.0.0
+ARG IGV_ZIP_SHA256=e6890955889057402434ee46226f30ef4f9e57b56161e850b844900e9087a60d
 
 RUN apt-get -o Acquire::Retries=5 update \
  && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
@@ -84,19 +85,34 @@ RUN set -eux; \
     rm /tmp/java-version
 
 RUN set -eux; \
-    curl --http1.1 -fSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/igv.zip "https://data.broadinstitute.org/igv/projects/downloads/2.19/IGV_${IGV_VERSION}.zip"; \
+    curl --http1.1 -fSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/igv.zip "https://data.broadinstitute.org/igv/projects/downloads/3.0/IGV_${IGV_VERSION}.zip"; \
     echo "${IGV_ZIP_SHA256}  /tmp/igv.zip" | sha256sum -c -; \
     mkdir -p /opt; \
     unzip -q /tmp/igv.zip -d /opt; \
     mv "/opt/IGV_${IGV_VERSION}" /opt/igv; \
     rm -f /tmp/igv.zip; \
-    chmod +x /opt/igv/igv.sh /opt/igv/igvtools /opt/igv/igvtools_gui /opt/igv/igvtools_gui_hidpi; \
+    chmod +x /opt/igv/igv.sh /opt/igv/igvtools /opt/igv/igvtools_gui; \
     mkdir -p /docs; \
     ln -s /opt/igv/igvtools_readme.txt /docs/igvtools_readme.txt; \
     printf '%s\n' "${IGV_VERSION}" > /opt/igv/VERSION
 
+# Compile only the public-API preference adapter with the pinned Eclipse
+# compiler. Maven artifacts can disappear. Restore identical bytes only.
+FROM distribution AS adapter
+ARG ECJ_SHA256=05cc22a24e7982970f63a405fc6c820bc80b806f27f3c5a6236fc475f8f7152b
+COPY docker/TafIgv.java /tmp/TafIgv.java
+RUN set -eux; \
+    curl --http1.1 -fSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/ecj.jar "https://repo.maven.apache.org/maven2/org/eclipse/jdt/ecj/3.40.0/ecj-3.40.0.jar"; \
+    echo "${ECJ_SHA256}  /tmp/ecj.jar" | sha256sum -c -; \
+    java -jar /tmp/ecj.jar -21 -proc:none -cp /opt/igv/lib/igv.jar -d /tmp /tmp/TafIgv.java
+
+FROM distribution
+COPY --from=adapter /tmp/TafIgv.class /opt/igv/libexec/
 COPY --from=novnc /opt/noVNC/ /opt/noVNC/
 COPY docker/igv_runtime.py docker/igv-resources.py docker/rfb-probe.py docker/igv-check.py /opt/igv/libexec/
+# Upstream excludes the toolbar artwork and slider notices from the JAR.
+# Keep the three unmodified notices from the v3.0.0 source with the distribution.
+COPY docker/IGV-LICENSE.txt docker/JLFGR-LICENSE.txt docker/SLIDER-LICENSE.txt /opt/igv/
 COPY docker/recipes/ /opt/igv/recipes/
 COPY docker/igv-gui /usr/local/bin/igv-gui
 
@@ -120,7 +136,7 @@ RUN set -eux; \
 
 WORKDIR /work
 ENV IGV_HOME=/opt/igv \
-    IGV_VERSION=2.19.9 \
+    IGV_VERSION=3.0.0 \
     IGV_JAVA_XMX=4g \
     PYTHONDONTWRITEBYTECODE=1 \
     TAFFISH_ENV=TAFFISH \

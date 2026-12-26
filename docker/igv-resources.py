@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 SCHEMA = 'taffish.igv.recipe.v1'
 RESERVED = {'manifest.json', 'READY', 'recipe.json', 'RESOURCE_LICENSE.txt', 'genome.json'}
-APP_RELEASE = '2.19.9-r1'
+APP_RELEASE = '3.0.0-r1'
 
 
 class Interrupted(BaseException):

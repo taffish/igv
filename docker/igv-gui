@@ -77,7 +77,7 @@ def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--outdir', type=Path, default=Path.cwd(), help='working/output directory (default: current directory)')
     p.add_argument('--log-dir', type=Path, help='retain component logs in a unique private session directory')
-    p.add_argument('--state-dir', type=Path, help='explicit writable persistent IGV preferences/download directory')
+    p.add_argument('--state-dir', type=Path, help='private writable state, one writer only. Back up first. Close the main window to save ordinary preferences. Session overrides stay temporary.')
     p.add_argument('--allow-network', action='store_true', help='enable upstream online sources; requires --state-dir')
     p.add_argument('--genome', type=Path, help='local indexed FASTA, 2bit or offline genome JSON')
     p.add_argument('--resource', help='exact shared member ID (id--version); no automatic scientific selection')
@@ -86,8 +86,11 @@ def arguments():
     p.add_argument('--host-port', type=int, help='mapped HTTP port used in printed URL')
     p.add_argument('--vnc-port', type=int, default=5901)
     p.add_argument('--display', default=':1')
-    p.add_argument('--geometry', default='1440x900')
-    p.add_argument('--bind-address', choices=['0.0.0.0', '127.0.0.1'], default='0.0.0.0')
+    p.add_argument('--geometry', default='1440x900', help='virtual desktop (default 1440x900). Try 1920x1440 for a saved UI_SCALE of 3 or 4. noVNC scaling only changes browser display.')
+    # Apptainer shares the host network. Docker/Podman need an internal listener.
+    shared_net = any(os.environ.get(k) for k in ('APPTAINER_CONTAINER', 'SINGULARITY_CONTAINER'))
+    p.add_argument('--bind-address', choices=['0.0.0.0', '127.0.0.1'],
+                   default='127.0.0.1' if shared_net else '0.0.0.0')
     p.add_argument('--url-host', default='127.0.0.1')
     p.add_argument('--startup-timeout', type=float, default=120)
     p.add_argument('--java-xmx', default=os.environ.get('IGV_JAVA_XMX', '4g'))
@@ -128,7 +131,7 @@ def arguments():
         except (OSError, ValueError):
             p.error('genome must be a nonempty readable local file')
     if a.state_dir:
-        a.state_dir = a.state_dir.resolve()
+        a.state_dir = Path(os.path.abspath(a.state_dir))
         if not a.state_dir.is_dir() or not os.access(a.state_dir, os.W_OK):
             p.error('--state-dir must be an existing writable directory')
     if a.password_file:
@@ -143,6 +146,8 @@ class Session:
         self.a = args
         self.stopping = 0
         self.children = {}
+        self.ui_scale = 1
+        self.preferences = None
         self.generations = {}
         self.logs = []
         self.endpoints = {}
@@ -406,7 +411,10 @@ class Session:
             raise InterruptedError()
         log = (self.root / (name + '.log')).open('wb')
         self.logs.append(log)
-        child = subprocess.Popen(command, env=self.env, cwd=self.a.outdir, stdout=log,
+        fds = ()
+        if name == 'app' and self.preferences and self.preferences.copy is not None:
+            fds = (self.preferences.copy.fileno(),)
+        child = subprocess.Popen(command, env=self.env, cwd=self.a.outdir, stdout=log, pass_fds=fds,
                                  stderr=subprocess.STDOUT, start_new_session=True,
                                  umask=0o022 if name == 'app' else -1)
         self.children[name] = child
@@ -487,11 +495,10 @@ class Session:
             if not (title.startswith('Integrative Genomics Viewer') or title.startswith('IGV') or title.startswith('igvtools')):
                 continue
             w, h = self.a.width - 32, self.a.height - 88
-            # IGVTools deliberately sets setResizable(false); preserve its native
-            # dialog geometry instead of repeatedly fighting Java's size hints.
-            if not self.a.tools:
-                self.run(['xdotool', 'windowsize', wid, str(w), str(h)])
-            self.run(['xdotool', 'windowmove', wid, '16', '56'])
+            # Never resize the visible IGV frame while a batch may be rendering.
+            # Only position the separate, fixed-size IGVTools dialog here.
+            if self.a.tools:
+                self.run(['xdotool', 'windowmove', wid, '16', '56'])
             # Use absolute X coordinates after Java/AWT reparenting.
             data = self.run(['xwininfo', '-id', wid]).stdout
             labels = {'X': 'Absolute upper-left X', 'Y': 'Absolute upper-left Y',
@@ -504,8 +511,16 @@ class Session:
             if not all(key in values for key in ('X', 'Y', 'WIDTH', 'HEIGHT')):
                 continue
             x, y, width, height = [int(values[k]) for k in ('X', 'Y', 'WIDTH', 'HEIGHT')]
-            size_ok = (300 <= width <= w and 150 <= height <= h) if self.a.tools else (width == w and height == h)
-            if size_ok and 0 <= x <= 40 and 32 <= y <= 88 and x + width <= self.a.width and y + height <= self.a.height:
+            if self.a.tools:
+                size_ok = 300 <= width <= w and 150 <= height <= h
+            else:
+                # AWT rounds the frame and each decoration separately. At 3x
+                # the actual 1920x1440 client is 1887x1344, eight pixels short.
+                # Require a near-full client and room for the whole outer frame.
+                s = self.ui_scale
+                size_ok = abs(w - width) <= 2 * s and abs(h - height) <= 4 * s
+            if (size_ok and 1 <= x <= 40 and 32 <= y <= 88
+                    and x + width + 1 <= self.a.width and y + height + 5 <= self.a.height):
                 values['desktop'] = self.a.geometry
                 values['layout'] = 'upstream-fixed-dialog' if self.a.tools else 'desktop-fill'
                 (self.root / 'geometry.json').write_text(json.dumps(values))
@@ -575,7 +590,24 @@ class Session:
             argv = ['--genome', launcher.resource_genome(a.resource)] + argv
         if a.genome:
             argv = ['--genome', str(a.genome)] + argv
-        command = launcher.java_command('igvtools_gui' if a.tools else 'igv', argv, self.env)
+        # Set IGV's initial outer frame before any batch commands. Openbox
+        # adds 1/1/20/5 pixels (left/right/top/bottom). AWT converts each
+        # inset separately to logical units at the saved Linux UI scale.
+        frame = None
+        if not a.tools:
+            if a.state_dir:
+                self.preferences = launcher.DesktopPreferences(a.state_dir)
+                scale = self.preferences.settings.get('UI_SCALE', '1')
+                if re.fullmatch(r'[+]?0*[1-9][0-9]{0,8}', scale):
+                    self.ui_scale = int(scale)
+            s = self.ui_scale
+            # IGV sets its minimum outer frame to 300x300 logical pixels.
+            if (16 // s + 300) * s > a.width or (56 // s + 300) * s > a.height:
+                raise ValueError(f'UI_SCALE={s} cannot fit the IGV minimum frame on {a.geometry}. '
+                                 'Try --geometry 1920x1440 for 3x/4x or a fresh unscaled state directory.')
+            frame = (16 // s, 56 // s, (a.width - 32) // s + 2 * (1 // s),
+                     (a.height - 88) // s + 20 // s + 5 // s)
+        command = launcher.java_command('igvtools_gui' if a.tools else 'igv', argv, self.env, frame, self.preferences)
         self.start('app', command)
         spec = importlib.util.spec_from_file_location('rfb', '/opt/igv/libexec/rfb-probe.py')
         rfb = importlib.util.module_from_spec(spec)
@@ -595,13 +627,15 @@ class Session:
             except (OSError, ValueError):
                 pass
             if time.monotonic() > deadline:
-                raise RuntimeError('GUI readiness timeout; inspect component logs')
+                raise RuntimeError('GUI readiness timeout; inspect component logs and window fit. Try a fresh unscaled state directory or a larger --geometry.')
             time.sleep(0.1)
         emit(f'ready; {url}; desktop={a.geometry}; geometry={self.root / "geometry.json"}')
         while True:
             if self.stopping:
                 raise InterruptedError()
             if self.check(allow_app_exit=True) == 0:
+                if self.preferences is not None:
+                    self.preferences.commit()
                 return 0
             time.sleep(0.1)
 
@@ -825,6 +859,13 @@ def main():
                 result = 1
         if session.stopping and before_cleanup == 0:
             result = 128 + session.stopping
+        if session.preferences is not None:
+            try:
+                session.preferences.close()
+            except OSError as error:
+                emit(f'ERROR: could not release state directory: {error}')
+                if result == 0:
+                    result = 1
         try:
             session.close_handles()
         except Exception as error:

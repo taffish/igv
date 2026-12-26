@@ -23,7 +23,7 @@ def run(argv, expected=0, cwd=None, env=None):
 
 
 def fixtures(root):
-    (root/'ref.fa').write_text('>chr1\n' + 'ACGT' * 250 + '\n')
+    (root/'ref.fa').write_text('>chr1\n' + 'N' * 1000 + '\n')
     (root/'ref.fa.fai').write_text('chr1\t1000\t6\t1000\t1001\n')
     (root/'input.bed').write_text('chr1\t100\t180\tSynthetic_B\nchr1\t10\t80\tSynthetic_A\n')
     (root/'expected.bed').write_text('chr1\t10\t80\tSynthetic_A\nchr1\t100\t180\tSynthetic_B\n')
@@ -31,8 +31,8 @@ def fixtures(root):
 
 
 def identity(root):
-    assert '2.19.9' in run(['igv', '--version']).splitlines()
-    assert 'IGV Version 2.19.9' in run(['igvtools', 'version'])
+    assert '3.0.0' in run(['igv', '--version']).splitlines()
+    assert 'IGV Version 3.0.0' in run(['igvtools', 'version'])
     assert '21.0.13.1' in run(['java', '-version'])
     assert 'IGV' in run(['igv', '--help'])
     assert '--genome' in run(['igv-gui', '--help'])
@@ -90,13 +90,15 @@ def resource(root):
     run(['igv-resources', 'list', '--resource-root', str(library)])
 
 
-def gui(root, extended=False, tools_gui=False):
+def gui(root, extended=False, tools_gui=False, wm_failure=False):
     fixtures(root)
     # The upstream genome batch command does not strip quotes. A relative,
     # space-free basename works even when the containing working path has spaces.
     (root/'batch.txt').write_text('genome ./ref.fa\nload "'+str(root/'input.bed')+'"\ngoto chr1:1-240\nsnapshotDirectory "'+str(root)+'"\nsnapshot export.png\n')
     baseline = {line.split()[9] for line in Path('/proc/net/tcp').read_text().splitlines()[1:] if line.split()[3] == '0A'}
     cases = [('ready-term', signal.SIGTERM, False, False)]
+    if wm_failure:
+        cases = [('wm-failure', None, False, False)]
     if extended:
         cases += [('ready-int', signal.SIGINT, False, False), ('early-int', signal.SIGINT, True, False),
                   ('early-term', signal.SIGTERM, True, False), ('closed-output', signal.SIGTERM, False, True),
@@ -131,12 +133,18 @@ def gui(root, extended=False, tools_gui=False):
                     minimum = (300, 150) if tools_gui else (1400, 800)
                     assert int(geometry['WIDTH']) >= minimum[0] and int(geometry['HEIGHT']) >= minimum[1]
                     if not tools_gui:
-                        while not (root/'export.png').exists():
+                        assert (int(geometry['WIDTH']), int(geometry['HEIGHT'])) == (1408, 812)
+                        assert 0 <= int(geometry['X']) <= 32 and 32 <= int(geometry['Y']) <= 88
+                        while not (root/'export.png').exists() or not (root/'export.png').read_bytes().endswith(b'IEND\xaeB`\x82'):
                             assert time.monotonic() < deadline, (session/'app.log').read_text()[-8000:]
                             time.sleep(0.1)
                         png = (root/'export.png').read_bytes()
                         assert png.startswith(b'\x89PNG\r\n\x1a\n')
                         assert all(x > 100 for x in struct.unpack('!II', png[16:24]))
+                if not early:
+                    assert 'igv-gui: starting;' in text and text.count('igv-gui: ready;') == 1
+                    assert text.index('igv-gui: starting;') < text.index('igv-gui: ready;')
+                    assert all(Path('/proc', str(pid)).exists() for pid in processes.values())
                 if sig is None:
                     os.kill(processes['wm'], signal.SIGTERM)
                 else:
@@ -144,7 +152,7 @@ def gui(root, extended=False, tools_gui=False):
                 status = child.wait(timeout=25)
                 text = (logs/'supervisor.log').read_text()
                 assert (status != 0 and 'wm exited' in text) if sig is None else status == 128 + sig, (status, text)
-                assert 'stopped; owned' in text, text
+                assert 'igv-gui: stopping;' in text and 'stopped; owned' in text, text
                 for pid in processes.values():
                     assert not Path('/proc', str(pid)).exists(), ('process leak', pid)
                 for name in ('home', 'config', 'cache', 'runtime', 'tmp', 'web'):
@@ -165,15 +173,15 @@ def gui(root, extended=False, tools_gui=False):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('mode', choices=['identity', 'tools', 'resource', 'gui', 'gui-extended', 'tools-gui'])
+    p.add_argument('mode', choices=['identity', 'tools', 'resource', 'gui', 'gui-extended', 'tools-gui', 'wm-failure'])
     p.add_argument('--work', type=Path)
     a = p.parse_args()
     temporary = tempfile.TemporaryDirectory(prefix='igv-check-') if a.work is None else None
     root = Path(temporary.name) if temporary else a.work.resolve()
     root.mkdir(parents=True, exist_ok=True)
     try:
-        if a.mode.startswith('gui') or a.mode == 'tools-gui':
-            gui(root, a.mode == 'gui-extended', a.mode == 'tools-gui')
+        if a.mode.startswith('gui') or a.mode in ('tools-gui', 'wm-failure'):
+            gui(root, a.mode == 'gui-extended', a.mode == 'tools-gui', a.mode == 'wm-failure')
         else:
             globals()[a.mode](root)
         print('IGV_' + a.mode.upper() + '_PASS', flush=True)

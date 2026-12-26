@@ -1,14 +1,18 @@
 #!/usr/bin/python3 -I
 """Container runtime paths and explicit resource selection; upstream Java is unchanged."""
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import runpy
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import uuid
+from xml.sax.saxutils import quoteattr
 
 
 def resources():
@@ -64,7 +68,209 @@ def local_genome(value):
     return str(path)
 
 
-def java_command(name, args, env):
+def fields(data):
+    # Same line and category semantics as PreferencesManager.load, including
+    # repeated sections, values containing '=' and last assignment wins.
+    section = 'NULL'
+    for line in re.split(r'\r\n?|\n', data.decode('utf-8')):
+        if line.startswith('##'):
+            section = line[2:].strip()
+            continue
+        key, sep, value = line.partition('=')
+        if sep and key:
+            yield (section, key), value
+
+
+def saved_proxy(settings):
+    port = settings.get('PROXY.PORT', '')
+    return (settings.get('PROXY.USE', '').lower() == 'true'
+            and bool(settings.get('PROXY.HOST', '').strip())
+            and bool(re.fullmatch(r'[+]?\d+', port)) and 0 < int(port) <= 65535)
+
+
+def merged_preferences(original, saved, reserved):
+    # IGV 3.0.0 drops all overridden keys when printing, even pre-existing
+    # values. Keep those keys from the original *generic* section only.
+    before, after = dict(fields(original)), dict(fields(saved))
+    if not saved.endswith(b'\n') or not {b'##RNA', b'##THIRD_GEN'} <= set(saved.splitlines()):
+        raise ValueError('incomplete IGV preference save; original retained')
+    for group, key in list(after):
+        if group == 'NULL' and key in reserved:
+            del after[group, key]
+    for (group, key), value in before.items():
+        if (group == 'NULL' and key in reserved) or group not in ('NULL', 'RNA', 'THIRD_GEN'):
+            after[group, key] = value
+    if after == before:
+        return original
+    # Keep comments, unknown sections and unchanged lines in place. Apply
+    # ordinary edits (including deletions) and append new keys by section.
+    lines = []
+    group = 'NULL'
+    for line in re.split(r'\r\n?|\n', original.decode('utf-8')):
+        if line.startswith('##'):
+            group = line[2:].strip()
+        else:
+            key, sep, value = line.partition('=')
+            if sep and key and after.get((group, key)) != before.get((group, key)):
+                continue
+        lines.append(line)
+    if lines[-1] == '':
+        lines.pop()
+    for (category, key), value in after.items():
+        if value != before.get((category, key)):
+            if category != group:
+                lines.append('##' + category)
+                group = category
+            lines.append(key + '=' + value)
+    return ('\n'.join(lines) + '\n').encode('utf-8')
+
+
+class DesktopPreferences:
+    """Give IGV an anonymous working copy. Publish only after a normal close."""
+    name = 'prefs.properties'
+    prefix = '.taf-igv-prefs-'
+
+    def __init__(self, state, create=False):
+        helpers = resources()
+        self.promote = helpers['promote']
+        self.durable_mode = helpers['durable_mode']
+        self.copy = None
+        path = Path(os.path.abspath(state))
+        if create and not path.exists():
+            if path.resolve() != path:
+                raise ValueError('use a physical IGV_STATE_DIR without symlinks')
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.root = helpers['Directory'](path)
+        try:
+            if self.root.path != path:
+                raise ValueError('use a physical state directory without symlinks')
+            try:
+                fcntl.flock(self.root.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError('state directory in use; close the other session or choose a separate directory')
+            if any(name.startswith(self.prefix) for name in self.root.names()):
+                raise ValueError('unfinished preference save; back up this directory and inspect .taf-igv-prefs-* before reuse')
+            self.original = b''
+            self.identity = None
+            if self.root.exists(self.name):
+                self.identity, self.original = self.read(self.name)
+            self.settings = {key: value for (category, key), value in fields(self.original)
+                             if category == 'NULL'}
+        except BaseException:
+            self.close()
+            raise
+
+    def read(self, name):
+        info = self.root.info(name)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & 0o222:
+            raise ValueError('prefs.properties must be a writable single-link regular file; back up and use a private copy')
+        with os.fdopen(self.root.file(name, os.O_RDWR), 'rb') as source:
+            data = source.read()
+            check = os.fstat(source.fileno())
+        def stamp(s):
+            # A Mac bind mount can update ctime after creating a file, even
+            # without a write. Check identity, access, mtime and exact bytes.
+            return (s.st_dev, s.st_ino, s.st_uid, s.st_gid, s.st_mode, s.st_size, s.st_mtime_ns)
+        if stamp(info) != stamp(check) or stamp(check) != stamp(self.root.info(name)):
+            raise ValueError('preferences changed while reading; close other writers and retry')
+        return stamp(check), data
+
+    def prepare(self, entries):
+        self.reserved = {entry.partition('=')[0] for entry in entries}
+        # Main discards all options on parser failure. Seed the copy with
+        # the listener disabled even when --preferences is never processed.
+        self.seed = self.original + b'\n##NULL\nPORT_ENABLED=false\n'
+        self.copy = os.fdopen(os.memfd_create('igv-preferences'), 'w+b')
+        self.copy.write(self.seed)
+        self.copy.flush()
+        if self.identity is None:
+            with os.fdopen(self.root.file(self.name, os.O_CREAT | os.O_EXCL | os.O_RDWR), 'wb') as new:
+                os.fchmod(new.fileno(), 0o600)
+            self.identity, data = self.read(self.name)
+            if data:
+                raise ValueError('preferences changed during creation; retained')
+        self.verify()
+
+    def verify(self):
+        self.root.guard()
+        if self.read(self.name) != (self.identity, self.original):
+            raise ValueError('prefs.properties changed during this session; concurrent edits retained')
+
+    def commit(self):
+        if self.copy is None:
+            return
+        self.verify()
+        self.copy.seek(0)
+        saved = self.copy.read()
+        if saved == self.seed:
+            return
+        merged = merged_preferences(self.original, saved, self.reserved)
+        if merged == self.original:
+            return
+        token = self.prefix + uuid.uuid4().hex
+        pending, previous = token + '.pending', token + '.previous'
+        root = self.root
+        try:
+            with os.fdopen(root.file(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL), 'wb') as out:
+                out.write(merged)
+                out.flush()
+                uid, gid, mode = self.identity[2:5]
+                if (os.geteuid(), os.getegid()) != (uid, gid):
+                    os.fchown(out.fileno(), uid, gid)
+                self.durable_mode(out.fileno(), mode & 0o777, lambda: root.info(pending))
+            staged = self.read(pending)
+            if staged[1] != merged:
+                raise ValueError('staged preferences changed')
+            self.verify()
+            # renameat2(NOREPLACE) claims the current entry without ever
+            # replacing another writer's file. Check again after the move.
+            self.promote(root, self.name, previous)
+            try:
+                moved = self.read(previous)
+                if moved != (self.identity, self.original):
+                    raise ValueError('preferences changed during save')
+                if self.read(pending) != staged:
+                    raise ValueError('staged preferences changed during save')
+                self.promote(root, pending, self.name)
+            except BaseException:
+                self.promote(root, previous, self.name)
+                raise
+            root.guard()
+            if self.read(previous) != moved or self.read(self.name)[1] != merged:
+                raise ValueError('preferences changed after save')
+            os.unlink(previous, dir_fd=root.fd)
+        except Exception as error:
+            raise RuntimeError(f'preference save interrupted; back up state and inspect {token}.*: {error}') from error
+
+    def close(self):
+        try:
+            if self.copy is not None:
+                self.copy.close()
+        finally:
+            os.close(self.root.fd)
+
+
+def session_preferences(home, entries):
+    # If parsing fails Main can discard both --preferences and --igvDirectory.
+    # Give DirectoryManager a private fallback via its Java Preferences key.
+    # Never seed ~/igv/prefs.properties: IGV migrates that legacy file into
+    # every newly selected state directory before applying session overrides.
+    fallback = home / 'fallback'
+    fallback.mkdir(mode=0o700)
+    prefs = fallback / 'prefs.properties'
+    prefs.write_text('\n'.join(entries) + '\n')
+    node = home / '.java' / '.userPrefs' / 'org' / 'igv'
+    node.mkdir(mode=0o700, parents=True)
+    (node / 'prefs.xml').write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE map SYSTEM "http://java.sun.com/dtd/preferences.dtd">\n'
+        '<map MAP_XML_VERSION="1.0">'
+        f'<entry key="igvDir" value={quoteattr(str(fallback))}/></map>\n',
+        encoding='utf-8')
+    return prefs
+
+
+def java_command(name, args, env, frame=None, preferences=None):
     shared_check()
     network = env.get('IGV_ALLOW_NETWORK', '0')
     if network not in ('0', '1'):
@@ -73,7 +279,8 @@ def java_command(name, args, env):
     state = Path(env.get('IGV_STATE_DIR', str(home / 'igv')))
     if network == '1' and not env.get('IGV_STATE_DIR'):
         raise ValueError('online use requires an explicit writable IGV_STATE_DIR')
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if preferences is None:
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not os.access(state, os.W_OK):
         raise ValueError('IGV_STATE_DIR must be writable; shared reference libraries stay read-only')
     version_help = args[:1] in (['--version'], ['--help'], ['-h'], ['-v'])
@@ -99,54 +306,59 @@ def java_command(name, args, env):
             raise ValueError('local reference required: --genome reference.fa; no implicit download')
         if network == '0' and any('://' in token for token in args):
             raise ValueError('remote input requires explicit IGV_ALLOW_NETWORK=1 and IGV_STATE_DIR')
-        # The upstream preferences override is a per-session file; it never
-        # overwrites a user's existing preference file or shared reference.
-        prefs = home / 'taffish.preferences'
-        entries = ['PORT_ENABLED=false', 'SHOW_GENOME_SERVER_WARNING=false']
+        # IGV skips these keys when it saves preferences. Persistent states
+        # therefore use a separate copy and a checked merge on normal close.
+        entries = ['PORT_ENABLED=false']
+        if frame is not None:
+            entries.append('IGV.Bounds=' + ','.join(map(str, frame)))
         if network == '0':
-            catalog = home / 'offline-genomes.tsv'
-            catalog.write_text('# Explicit local reference only\n')
-            entries += ['IGV.genome.sequence.dir=' + str(catalog),
-                        'IGV.backup.genome.sequence.dir=' + str(catalog),
-                        'PROVISIONING_URL_DEFAULT=', 'PROVISIONING.URL=',
+            # Main initializes the proxy from saved state BEFORE --preferences.
+            # Never use an existing online proxy for an offline session.
+            if preferences is not None and saved_proxy(preferences.settings):
+                raise ValueError('saved proxy is enabled; use a separate offline state directory')
+            entries += ['PROVISIONING_URL_DEFAULT=', 'PROVISIONING.URL=',
                         'PROXY.USE=true', 'PROXY.HOST=127.0.0.1', 'PROXY.PORT=9',
                         'PROXY.TYPE=HTTP', 'PROXY.DISABLE_CHECK=true']
         # Do not silently override a second user preferences file.
-        if any(token in ('-o', '--preferences', '--igvDirectory', '-p', '--port') for token in args):
+        if any(token.split('=', 1)[0] in ('-o', '--preferences', '--igvDirectory', '-p', '--port') for token in args):
             raise ValueError('use IGV_STATE_DIR/igv-gui --state-dir; custom preferences and command ports are not exposed by this launcher')
-        prefs.write_text('\n'.join(entries) + '\n')
+        prefs = session_preferences(home, entries)
+        if preferences is not None:
+            preferences.prepare(entries)
         args = ['--igvDirectory', str(state), '--preferences', str(prefs)] + args
     if name == 'igvtools' and network == '0':
         if any('://' in token for token in args):
             raise ValueError('remote input requires explicit IGV_ALLOW_NETWORK=1 and IGV_STATE_DIR')
-        if args and args[0].lower() in ('count', 'totdf', 'formatexp') and len(args) >= 4:
+        if args and args[0].lower() in ('count', 'totdf', 'tile') and len(args) >= 4:
             if not Path(args[-1]).is_file():
                 raise ValueError('IGVTools requires an explicit local genome file; aliases would download')
     heap = env.get('IGV_JAVA_XMX' if desktop else 'IGVTOOLS_JAVA_XMX', '4g' if desktop else '1500m')
     if not re.fullmatch(r'[1-9][0-9]*[mMgG]', heap):
         raise ValueError('heap must be a positive m/g value')
-    command = ['/opt/java/bin/java', '--module-path=/opt/igv/lib', '-Xmx' + heap,
-               '-Duser.home=' + str(home), '-Djava.io.tmpdir=' + env.get('TMPDIR', '/tmp'),
-               '-Dsamjdk.snappy.disable=true', '-Djava.net.preferIPv4Stack=true']
+    command = ['/opt/java/bin/java', '@/opt/igv/igv.args', '-Xmx' + heap,
+               '-Duser.home=' + str(home), '-Djava.io.tmpdir=' + env.get('TMPDIR', '/tmp')]
     if network == '0':
         command += ['-Dhttp.proxyHost=127.0.0.1', '-Dhttp.proxyPort=9',
                     '-Dhttps.proxyHost=127.0.0.1', '-Dhttps.proxyPort=9', '-Dhttp.nonProxyHosts=']
-    if gui and not (desktop and version_help):
-        command += ['@/opt/igv/igv.args']
-    else:
+    if not gui or (desktop and version_help):
         command += ['-Djava.awt.headless=true']
     if name == 'igvtools_gui_hidpi':
         command += ['-Dsun.java2d.uiScale=2']
     if name in ('igvtools_gui', 'igvtools_gui_hidpi'):
         args = ['gui'] + args
-    module = 'org.broad.igv.ui.Main' if desktop else 'org.broad.igv.tools.IgvTools'
-    return command + ['--module=org.igv/' + module] + args
+    # IGV 3 uses the distribution classpath. HiDPI is the upstream Java scale option.
+    main_class = 'org.igv.ui.Main' if desktop else 'org.igv.tools.IgvTools'
+    if preferences is not None and preferences.copy is not None:
+        command += ['-Dtaffish.preferences=/proc/self/fd/' + str(preferences.copy.fileno())]
+        return command + ['-cp', '/opt/igv/lib/*:/opt/igv/libexec', 'TafIgv'] + args
+    return command + ['-cp', '/opt/igv/lib/*', main_class] + args
 
 
 def main():
     name = Path(sys.argv[0]).name
     number = 0
     child = None
+    preferences = None
     def stop(sig, _):
         nonlocal number
         number = number or sig
@@ -157,10 +369,14 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix='igv-runtime-') as private:
             env = dict(os.environ, HOME=private)
-            command = java_command(name, sys.argv[1:], env)
+            if (name == 'igv' and env.get('IGV_STATE_DIR')
+                    and sys.argv[1:2] not in (['--version'], ['--help'], ['-v'], ['-h'])):
+                preferences = DesktopPreferences(env['IGV_STATE_DIR'], create=True)
+            command = java_command(name, sys.argv[1:], env, preferences=preferences)
             if number:
                 return 128 + number
-            child = subprocess.Popen(command, env=env)
+            fds = (preferences.copy.fileno(),) if preferences else ()
+            child = subprocess.Popen(command, env=env, pass_fds=fds)
             if number:
                 child.terminate()
             while child.poll() is None:
@@ -172,11 +388,15 @@ def main():
                             child.wait(timeout=3)
                         except subprocess.TimeoutExpired:
                             child.kill(); child.wait(timeout=3)
+            if preferences and not number and child.returncode == 0:
+                preferences.commit()
             return 128 + number if number else (child.returncode if child.returncode >= 0 else 128 - child.returncode)
     except Exception as error:
         print(name + ': ' + str(error), file=sys.stderr)
         return 1
     finally:
+        if preferences is not None:
+            preferences.close()
         if child is not None and child.poll() is None:
             child.terminate()
             try:
