@@ -8,6 +8,15 @@ IGV displays genomic tracks alongside a local reference and includes IGVTools fo
 
 **[Installation](#installation) · [Data and Databases](#data-and-databases) · [Quick Start](#quick-start) · [Usage](#usage) · [Graphical Interface](#graphical-interface) · [Inputs and Outputs](#inputs-and-outputs) · [Citation](#license-and-citation)**
 
+## What's Included
+
+**IGV Desktop 3.0.0** includes a genome browser and IGVTools. Put the selected name after the TAFFISH launcher.
+
+- **Desktop** uses `igv`, `igvtools_gui` or `igvtools_gui_hidpi` on an X display.
+- **Browser access** uses `igv-gui` for IGV or `igv-gui --tools` for IGVTools. Keep the session on localhost. It defaults to HTTP without a password.
+- **File processing** uses `igvtools`. Use fresh output and temporary paths. Some operations can erase files even on a successful exit.
+- **References** can be supplied locally or downloaded separately with `igv-resources` after explicit network approval.
+
 ## Installation
 
 New to TAFFISH? [Install TAFFISH](https://github.com/taffish/taffish-docs/blob/main/en/quick-start.en.md#install-taffish) and prepare a supported container backend first.
