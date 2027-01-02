@@ -8,7 +8,7 @@ Integrative Genomics Viewer is developed by the [Integrative Genomics Viewer pro
 
 **TAFFISH Tool** · `igv` · `3.0.0-r1`
 
-📖 **Usage guide** — Explore commands and parameters on [TAFFISH Hub](https://taffish.github.io/en/apps/igv/3.0.0-r1/).\
+📖 **Usage guide** — See how to install and use this version on [TAFFISH Hub](https://taffish.github.io/en/apps/igv/3.0.0-r1/).\
 📦 **Container images** — Available on [Docker Hub](https://hub.docker.com/r/taffish/igv) and [GHCR](https://github.com/taffish/igv/pkgs/container/igv).
 
 **[Installation](#installation) · [Data and Databases](#data-and-databases) · [Quick Start](#quick-start) · [Usage](#usage) · [Graphical Interface](#graphical-interface) · [Inputs and Outputs](#inputs-and-outputs) · [Citation](#license-and-citation)**
